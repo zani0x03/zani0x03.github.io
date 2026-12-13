@@ -1,5 +1,5 @@
-# O contexto de build precisa ser pequeno e previsível — no Kaniko ele é empacotado e
-# enviado ao pod que constrói a imagem.
+# O contexto de build precisa ser pequeno e previsível: o buildx do runner o empacota e
+# envia ao BuildKit do cluster, que constrói a imagem.
 #
 # `.git` fora daqui é obrigatório, não otimização: o Gemfile deste repositório já usou
 # `gemspec`, que montava a lista de arquivos com `git ls-files` e quebrava sem o

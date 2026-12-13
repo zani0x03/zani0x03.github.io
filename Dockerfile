@@ -14,21 +14,13 @@
 # binário do Dart compilado contra glibc. Em Alpine (musl) ele falha em tempo de execução,
 # e o erro é obscuro. O peso extra fica só neste estágio, que é descartado.
 #
-# RUBY 3.2, E NÃO 3.3 — a versão está amarrada ao Gemfile.lock, não a uma preferência.
+# Ruby 4.0, versão exata, junto com o Gemfile.lock. O lock é regerado com esta mesma imagem,
+# num pod descartável no cluster (o Mac do autor só tem o Ruby 2.6 do sistema): o passo a
+# passo está no README do blog no projeto servidor (config/kubernetes/blog). O lock antigo,
+# gerado sob o Ruby 2.6, prendia o build ao Ruby 3.2 (google-protobuf 3.23.4 exigia < 3.3).
 #
-# O lock é gerado no macOS do autor, onde só existe o Ruby 2.6 do sistema. Resolvendo sob
-# 2.6, o bundler escolhe versões de gem compatíveis com ele, e `google-protobuf 3.23.4`
-# (dependência transitiva do sass-embedded) declara `required_ruby_version < 3.3.dev`. Com a
-# imagem 3.3 o build falha assim, no `bundle install`:
-#
-#   google-protobuf-3.23.4-x86_64-linux requires ruby version < 3.3.dev, >= 2.6,
-#   which is incompatible with the current version, 3.3.12
-#
-# Isso não expõe Ruby em produção: este estágio é descartado, e a imagem final é só nginx
-# com os estáticos. Mas é dívida — o lock apodrece preso a um Ruby EOL. A correção de raiz é
-# ter um Ruby moderno na máquina do autor (rbenv/asdf), regerar o lock e subir esta linha
-# junto. Enquanto isso, 3.2 e o lock andam juntos.
-FROM ruby:3.2-slim-bookworm AS build
+# Ao subir esta linha, regerar o lock com a mesma imagem e subir os dois juntos.
+FROM ruby:4.0.10-slim-trixie AS build
 
 WORKDIR /site
 
@@ -37,9 +29,9 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential \
  && rm -rf /var/lib/apt/lists/*
 
-# Bundler fixado na versão que gerou o Gemfile.lock (seção BUNDLED WITH). Deixar o
-# bundler da imagem decidir torna o build não determinístico entre versões do Ruby base.
-RUN gem install bundler -v 2.4.22
+# Bundler: o lock declara BUNDLED WITH 4.0.20, que é o bundler que já vem no Ruby 4.0.10.
+# Se a imagem acima mudar e trouxer outro bundler, o lock é regerado junto (ver acima), e a
+# versão continua casando sem `gem install bundler`.
 
 # Gemfile e lock primeiro, e só depois o resto do site: enquanto as dependências não
 # mudarem, esta camada é reaproveitada e o build não refaz o `bundle install`.
@@ -49,9 +41,8 @@ COPY Gemfile Gemfile.lock ./
 # desatualizado em relação ao Gemfile, o build FALHA em vez de silenciosamente resolver
 # outra versão. É o que faz a imagem ser reprodutível.
 #
-# O lock precisa declarar as plataformas Linux (`bundle lock --add-platform x86_64-linux
-# aarch64-linux`), senão o bundle aqui recusa: por padrão ele nasce só com a plataforma da
-# máquina que rodou o bundle install pela primeira vez.
+# O lock declara as plataformas x86_64-linux-gnu, aarch64-linux-gnu, arm64-darwin e ruby.
+# Sem a plataforma Linux, o bundle aqui recusa o lock.
 RUN bundle config set --local deployment true \
  && bundle config set --local without 'development test' \
  && bundle install
@@ -67,7 +58,10 @@ RUN bundle exec jekyll build --trace
 # ---------------------------------------------------------------------------
 # Estágio 2 — serviço
 # ---------------------------------------------------------------------------
-FROM nginx:1.27-alpine
+# nginx-unprivileged (imagem oficial do projeto nginx): já roda como UID 101, escuta na 8080 e
+# grava o PID em /tmp. Funciona com o sistema de arquivos só leitura do pod, montando emptyDir
+# só em /tmp e /var/cache/nginx. Linha estável 1.30, versão e Alpine exatos.
+FROM nginx/nginx-unprivileged:1.30.9-alpine3.24
 
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /site/_site /usr/share/nginx/html
@@ -75,8 +69,8 @@ COPY --from=build /site/_site /usr/share/nginx/html
 # Documental: quem publica a porta é o Service do Kubernetes.
 EXPOSE 8080
 
-# nginx roda como não-root pela porta 8080 (ver nginx.conf). Portas abaixo de 1024
-# exigiriam privilégio que este pod não tem motivo para ter.
-USER nginx
+# UID numérico, e não o nome: com runAsNonRoot o kubelet precisa de número para provar que o
+# usuário não é root. A imagem base já declara USER 101; repetido aqui para ficar explícito.
+USER 101
 
 # A imagem base já define o CMD do nginx em foreground.

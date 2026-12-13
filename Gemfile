@@ -8,7 +8,11 @@ source "https://rubygems.org"
 # (ex.: dentro de um container). Este repositório é um *site*, não um tema
 # publicado — então as dependências passam a ser declaradas diretamente.
 
-gem "jekyll", "~> 4.3"
+gem "jekyll", "~> 4.4"
 gem "jekyll-theme-hacker", "~> 0.2"
 gem "jekyll-seo-tag", "~> 2.8"
 gem "webrick", "~> 1.7"
+
+# Desde o Ruby 3.4 o bigdecimal não vem mais na biblioteca padrão, e o liquid 4 (dependência
+# do jekyll 4.4) ainda faz require dele. Sem esta linha o build falha com LoadError.
+gem "bigdecimal", "~> 3.1"
