@@ -1,18 +1,22 @@
-# Build e publicação da imagem do blog no Nexus interno.
+# Build e publicação da imagem do blog no Nexus do cluster srv-deb.
 #
-# Roda nos runners self-hosted do cluster (ARC). Kaniko, e não Docker/BuildKit: BuildKit
-# rootless ainda exige `privileged: true` dentro do Kubernetes por causa do seccomp/AppArmor
-# do próprio container, o que contraria a postura de "nenhum container privilegiado" deste
-# cluster.
+# Roda no runner `zp3-blog` (ARC, um pod efêmero por job, sem privilégio). O build não acontece
+# no runner: o buildx manda o contexto para o BuildKit rootless do cluster (driver remote,
+# tcp://buildkitd.buildkit:1234), que constrói e empurra a imagem no docker-hosted do Nexus.
+# A credencial do Nexus (usuário `ci`) não é secret do GitHub: vem do Vault pelo ESO e já está
+# no runner em $DOCKER_CONFIG; o buildx a repassa ao BuildKit só na hora do push.
 #
-# A credencial do Nexus NÃO vem de secret do GitHub: ela vive no cluster (Vault → ESO →
-# Secret `nexus-registry-push`) e chega como variável de ambiente no pod do runner. Só o
-# runner a enxerga — o pod irmão do Kaniko não herda —, por isso o config.json é escrito
-# aqui e lido de lá pelo diretório de trabalho compartilhado.
+# Depois do push, quem publica é o ArgoCD Image Updater: ele vê a tag nova (SHA do commit),
+# escreve no kustomization.yaml do blog no zp3-gitops, e o ArgoCD aplica. Nenhum passo deste
+# workflow toca o cluster nem o zp3-gitops.
 #
-# Não existe job de teste separado: o `jekyll build` acontece dentro do Dockerfile, então
-# um site que não compila reprova o build da imagem. O que existe é o gate de terceiros
-# abaixo, que o build sozinho não pegaria.
+# Não existe job de teste separado: o `jekyll build` acontece dentro do Dockerfile, então um
+# site que não compila reprova o build da imagem, e nada é publicado. O que existe é o gate de
+# terceiros abaixo, que o build sozinho não pegaria.
+#
+# Repositório PÚBLICO: nenhum workflow que use o runner do cluster dispara em `pull_request` ou
+# `pull_request_target` (código de fork rodaria dentro do cluster). Só push no main e disparo
+# manual por quem tem escrita.
 
 name: build
 
@@ -20,6 +24,15 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Dois pushes seguidos: o segundo cancela o primeiro. Só a imagem do último commit interessa
+# (o Image Updater escolhe a mais nova de qualquer forma), e o runner é um só.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   # Gate da capability `zero-third-party`: o blog não pode fazer requisição para origem
@@ -30,9 +43,9 @@ jobs:
   # O CHECKLIST.md pede a mesma verificação antes de publicar. Aqui ela é obrigatória:
   # checklist depende de alguém lembrar.
   terceiros:
-    runs-on: zani0x03-blog-runners
+    runs-on: zp3-blog
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Nenhum recurso de terceiro no conteúdo
         run: |
@@ -54,29 +67,24 @@ jobs:
 
   build:
     needs: terceiros
-    runs-on: zani0x03-blog-runners
+    runs-on: zp3-blog
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Roda no próprio runner (sem `container:`) — é o único lugar onde as variáveis do
-      # Nexus existem. `printf`, não heredoc: heredoc indentado dentro de um `run: |` já
-      # gerou JSON inválido (`invalid character '\n' in string literal`) neste cluster.
-      - name: Preparar credencial do registry
-        run: |
-          AUTH=$(printf '%s:%s' "$NEXUS_REGISTRY_USERNAME" "$NEXUS_REGISTRY_PASSWORD" | base64 -w0)
-          mkdir -p .docker
-          printf '{"auths":{"nexus.infra.svc.cluster.local:5003":{"auth":"%s"}}}' "$AUTH" > .docker/config.json
-
-      # Tag = SHA do commit, que é o que o Argo CD Image Updater observa (estratégia
-      # `newest-build`) para escrever a tag nova no zp3-gitops.
-      - name: Build e push via Kaniko
-        uses: docker://registry.gitlab.com/gitlab-ci-utils/container-images/kaniko:debug
-        env:
-          DOCKER_CONFIG: /github/workspace/.docker
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          args: >-
-            --dockerfile=Dockerfile
-            --context=dir:///github/workspace
-            --destination=nexus.infra.svc.cluster.local:5003/aplicacoes/zani0x03-blog/blog:${{ github.sha }}
-            --insecure
-            --skip-tls-verify
+          driver: remote
+          endpoint: tcp://buildkitd.buildkit:1234
+
+      # Tag = SHA do commit: é o formato que o Image Updater aceita (regexp ^[0-9a-f]{40}$) e
+      # ordena pela data de criação (newest-build). Sem `latest`: tag móvel não entra no cluster.
+      #
+      # provenance: false — sem isso o build-push-action publica um índice OCI com um manifesto
+      # de atestação ao lado da imagem; a imagem fica com um manifesto simples, que é o que o
+      # Image Updater lê para saber a data de criação.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          provenance: false
+          tags: nexus.nexus.svc.cluster.local:5003/blog:${{ github.sha }}
